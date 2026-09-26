@@ -30,7 +30,7 @@ def board(tmp_path, monkeypatch):
 def _claimed_running(conn, *, pid: int, started_at, max_runtime=None) -> str:
     tid = kb.create_task(conn, title="job", assignee="worker", max_runtime_seconds=max_runtime)
     kb.claim_task(conn, tid)
-    kbd._set_worker_pid(conn, tid, pid)
+    kbd._set_worker_pid(conn, kb.get_task(conn, tid), pid)
     old = int(time.time()) - 3600
     with kb.write_txn(conn):
         conn.execute("UPDATE tasks SET worker_started_at = ?, started_at = ?, claim_expires = ? WHERE id = ?",
@@ -121,7 +121,7 @@ def test_unverified_fingerprint_capture_never_authorizes_a_signal(board, monkeyp
     monkeypatch.setattr(status, "_get_process_start_time", lambda pid: None)
     tid = kb.create_task(conn, title="job", assignee="worker", max_runtime_seconds=1)
     kb.claim_task(conn, tid)
-    kbd._set_worker_pid(conn, tid, os.getpid())
+    kbd._set_worker_pid(conn, kb.get_task(conn, tid), os.getpid())
     row = conn.execute("SELECT worker_started_at FROM tasks WHERE id = ?", (tid,)).fetchone()
     assert row["worker_started_at"] == kbd.UNVERIFIED_WORKER_FINGERPRINT
     monkeypatch.undo()

@@ -222,7 +222,7 @@ def test_stale_claim_reclaim_event_records_diagnostic_payload(
         t = kb.create_task(conn, title="x", assignee="a")
         host = _kb._claimer_id().split(":", 1)[0]
         kb.claim_task(conn, t, claimer=f"{host}:worker")
-        kbd._set_worker_pid(conn, t, 12345)
+        kbd._set_worker_pid(conn, kb.get_task(conn, t), 12345)
         old_expires = int(time.time()) - 3600
         hb_at = int(time.time()) - 1800
         conn.execute(
@@ -284,7 +284,7 @@ def test_stale_claim_extend_live_worker_does_not_count_failure(
         t = kb.create_task(conn, title="live worker", assignee="a")
         host = _kb._claimer_id().split(":", 1)[0]
         kb.claim_task(conn, t, claimer=f"{host}:worker")
-        kbd._set_worker_pid(conn, t, 12345)
+        kbd._set_worker_pid(conn, kb.get_task(conn, t), 12345)
         old_expires = int(time.time()) - 3600
         conn.execute(
             "UPDATE tasks SET claim_expires = ? WHERE id = ?",
@@ -1968,7 +1968,7 @@ def test_archive_running_task_terminates_worker(kanban_home, monkeypatch):
         kb.claim_task(conn, t, claimer=f"{host}:worker")
         # A verified spawn: an uncaptured fingerprint would (correctly) refuse the signal.
         monkeypatch.setattr(kbd, "_process_fingerprint", lambda _pid: "boot:1|777")
-        kbd._set_worker_pid(conn, t, 54321)
+        kbd._set_worker_pid(conn, kb.get_task(conn, t), 54321)
 
         monkeypatch.setattr(kb, "_pid_alive", lambda _pid: False)
         signalled = []

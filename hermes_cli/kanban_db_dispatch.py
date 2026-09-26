@@ -17,6 +17,7 @@ import sys
 import time
 from dataclasses import dataclass
 from dataclasses import field
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from typing import Callable
@@ -1345,6 +1346,7 @@ def _record_task_failure(
     end_run: bool = False,
     event_payload_extra: Optional[dict] = None,
     infrastructure: bool = False,
+    expected_task: Optional["Task"] = None,
 ) -> bool:
     """Record a non-success outcome and maybe trip the circuit breaker; every
     non-success path funnels through here so ``consecutive_failures`` stays
@@ -1368,6 +1370,16 @@ def _record_task_failure(
         failure_limit = DEFAULT_FAILURE_LIMIT
     error = error[:500]
     with _kb.write_txn(conn):
+        # Only spawn callers supply this snapshot. Crash/timeout callers have
+        # already closed their run and retain their existing accounting contract.
+        if expected_task is not None and not conn.execute(
+            "SELECT 1 FROM tasks t JOIN task_runs r ON r.id = t.current_run_id "
+            "WHERE t.id = ? AND t.current_run_id = ? AND t.claim_lock = ? "
+            "AND t.status = 'running' AND r.task_id = t.id "
+            "AND r.claim_lock = t.claim_lock AND r.status = 'running' AND r.ended_at IS NULL",
+            (task_id, expected_task.current_run_id, expected_task.claim_lock),
+        ).fetchone():
+            return False
         row = conn.execute(
             "SELECT consecutive_failures, status, max_retries, current_run_id "
             "FROM tasks WHERE id = ?", (task_id,),
@@ -1456,21 +1468,52 @@ def _record_task_failure(
         return True
 
 
-def _set_worker_pid(conn: sqlite3.Connection, task_id: str, pid: int) -> None:
-    """Record the spawned child's pid + its restart-stable fingerprint (``_process_fingerprint``), and
-    emit a ``spawned`` event carrying them. The fingerprint is what lets every later liveness/kill
-    decision tell OUR worker from a process that recycled the PID after a reboot. A failed capture is
-    persisted as ``UNVERIFIED_WORKER_FINGERPRINT``, never NULL: NULL is the legacy pre-fingerprint row
-    whose bare-PID kill authority a new spawn must not inherit."""
-    started_at = _process_fingerprint(int(pid)) or UNVERIFIED_WORKER_FINGERPRINT
+def _set_worker_pid(conn: sqlite3.Connection, task: "Task", pid: Optional[int]) -> bool:
+    """Publish only into the run captured BEFORE resolution/spawn, never its successor.
+
+    A fast worker can have closed its run already. Retain its PID/fingerprint on
+    that historical row for the terminal reaper, but do not resurrect the task.
+    The event also retains the workspace actually passed to the spawn function.
+    True means the launch was recorded, not that its claim is still active.
+    """
+    if task.current_run_id is None or not task.claim_lock:
+        return False
+    started_at = (_process_fingerprint(int(pid)) or UNVERIFIED_WORKER_FINGERPRINT) if pid else None
     with _kb.write_txn(conn):
-        conn.execute("UPDATE tasks SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
-                     (int(pid), started_at, task_id))
-        run_id = _kb._current_run_id(conn, task_id)
-        if run_id is not None:
-            conn.execute("UPDATE task_runs SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
-                         (int(pid), started_at, run_id))
-        _kb._append_event(conn, task_id, "spawned", {"pid": int(pid), "started_at": started_at}, run_id=run_id)
+        run = conn.execute(
+            "SELECT ended_at, worker_pid, worker_started_at FROM task_runs "
+            "WHERE id = ? AND task_id = ? AND claim_lock = ?",
+            (task.current_run_id, task.id, task.claim_lock),
+        ).fetchone()
+        if run is None:
+            return False
+        # A duplicate/conflicting publication must not replace process evidence.
+        if run["worker_pid"] is not None and (
+            run["worker_pid"] != pid or run["worker_started_at"] != started_at
+        ):
+            return False
+        current = conn.execute(
+            "SELECT 1 FROM tasks WHERE id = ? AND status = 'running' "
+            "AND current_run_id = ? AND claim_lock = ? "
+            "AND workspace_path IS ? AND branch_name IS ?",
+            (task.id, task.current_run_id, task.claim_lock, task.workspace_path, task.branch_name),
+        ).fetchone() is not None and run["ended_at"] is None
+        if pid:
+            conn.execute(
+                "UPDATE task_runs SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
+                (int(pid), started_at, task.current_run_id),
+            )
+            if current:
+                conn.execute(
+                    "UPDATE tasks SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
+                    (int(pid), started_at, task.id),
+                )
+            _kb._append_event(
+                conn, task.id, "spawned",
+                {"pid": int(pid), "started_at": started_at, "workspace_path": task.workspace_path},
+                run_id=task.current_run_id,
+            )
+        return current or run["ended_at"] is not None
 
 
 def _clear_failure_counter(conn: sqlite3.Connection, task_id: str) -> None:
@@ -2052,31 +2095,51 @@ def _dispatch_lane_task(
     claimed = claim(conn, task_id, ttl_seconds=ttl_seconds)
     if claimed is None:
         return False
+    # Keep a private snapshot; callbacks receive separate Task instances.
+    claimed = replace(claimed)
     try:
         resolved_branch_name = None
         if claimed.workspace_kind == "worktree":
-            workspace, resolved_branch_name = _kbw._resolve_worktree_workspace(claimed, board=board)
+            workspace, resolved_branch_name = _kbw._resolve_worktree_workspace(replace(claimed), board=board)
         else:
-            workspace = _kbw.resolve_workspace(claimed, board=board)
+            workspace = _kbw.resolve_workspace(replace(claimed), board=board)
     except Exception as exc:
         if _record_task_failure(
             conn, claimed.id, f"workspace: {exc}",
             outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
+            expected_task=claimed,
         ):
             result.auto_blocked.append(claimed.id)
         return False
-    _kbw.set_workspace_path(conn, claimed.id, str(workspace))
+    branch_name = claimed.branch_name
     if claimed.workspace_kind == "worktree":
-        _kbw.set_branch_name(conn, claimed.id, resolved_branch_name or (claimed.branch_name or "").strip() or f"wt/{claimed.id}")
-    _kbw._maybe_emit_scratch_tip(conn, claimed.id, claimed.workspace_kind)
+        branch_name = resolved_branch_name or (claimed.branch_name or "").strip() or f"wt/{claimed.id}"
+    if not _kbw._publish_claimed_workspace(conn, claimed, workspace, branch_name=branch_name):
+        if _record_task_failure(
+            conn, claimed.id, "workspace context changed", outcome="spawn_failed",
+            failure_limit=failure_limit, release_claim=True, end_run=True, expected_task=claimed,
+        ):
+            result.auto_blocked.append(claimed.id)
+        return False
+    claimed = replace(claimed, workspace_path=str(workspace), branch_name=branch_name)
+    _kbw._maybe_emit_scratch_tip(
+        conn, claimed.id, claimed.workspace_kind, run_id=claimed.current_run_id)
     if lane == "review":
         # Force-load sdlc-review; the kanban lifecycle is already in every
         # worker's system prompt via KANBAN_GUIDANCE.
         claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
     try:
-        pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
-        if pid:
-            _set_worker_pid(conn, claimed.id, int(pid))
+        pid = _call_spawn_fn(
+            spawn_fn if spawn_fn is not None else _default_spawn, replace(claimed), str(workspace), board)
+        if not _set_worker_pid(conn, claimed, int(pid) if pid else None):
+            # Workspace/claim changed during spawn. Preserve any PID evidence
+            # on the original run, then close only that still-owned attempt.
+            if _record_task_failure(
+                conn, claimed.id, "launch context changed", outcome="spawn_failed",
+                failure_limit=failure_limit, release_claim=True, end_run=True, expected_task=claimed,
+            ):
+                result.auto_blocked.append(claimed.id)
+            return False
         # Fires AFTER the PID (when reported) is durably persisted. Best-effort.
         _kb._fire_worker_spawned_hook(conn, claimed, str(workspace), pid, board=board)
         # consecutive_failures is deliberately NOT reset here: resetting on
@@ -2096,7 +2159,7 @@ def _dispatch_lane_task(
         if _record_task_failure(
             conn, claimed.id, str(exc),
             outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
-            infrastructure=infrastructure,
+            infrastructure=infrastructure, expected_task=claimed,
         ):
             result.auto_blocked.append(claimed.id)
         return False

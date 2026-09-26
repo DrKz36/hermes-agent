@@ -22,7 +22,7 @@ def kanban_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def _time_out_once(conn, tid: str) -> None:
     kb.claim_task(conn, tid)
-    kbd._set_worker_pid(conn, tid, os.getpid())
+    kbd._set_worker_pid(conn, kb.get_task(conn, tid), os.getpid())
     started = int(time.time()) - 30
     with kb.write_txn(conn):
         conn.execute("UPDATE tasks SET started_at = ? WHERE id = ?", (started, tid))

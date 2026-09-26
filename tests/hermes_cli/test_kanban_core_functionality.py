@@ -277,7 +277,7 @@ def test_max_runtime_terminates_overrun_worker(kanban_home):
             )
             # Spawn by hand: claim + set pid + set active run start to the past.
             kb.claim_task(conn, tid)
-            kbd._set_worker_pid(conn, tid, os.getpid())   # any live pid works
+            kbd._set_worker_pid(conn, kb.get_task(conn, tid), os.getpid())   # any live pid works
             # Backdate both the task-level first-start timestamp and the active
             # run timestamp so elapsed > limit under the per-run runtime model.
             old_started = int(time.time()) - 30
@@ -410,7 +410,7 @@ def test_stale_run_cannot_block_or_heartbeat_new_attempt(kanban_home, monkeypatc
 
         kb.claim_task(conn, tid)
         run1 = kb.latest_run(conn, tid)
-        kbd._set_worker_pid(conn, tid, 98765)
+        kbd._set_worker_pid(conn, kb.get_task(conn, tid), 98765)
         monkeypatch.setattr(_kb, "_pid_alive", lambda pid: False)
         assert kbd.detect_crashed_workers(conn) == [tid]
 
@@ -1211,7 +1211,7 @@ def _drive_worker_exit(conn, tid, fake_pid, raw_status):
     host_prefix = _kb._claimer_id().split(":", 1)[0]
     claimed = _kb.claim_task(conn, tid, claimer=f"{host_prefix}:mock")
     assert claimed is not None, "task was not claimable for the next attempt"
-    _kbd._set_worker_pid(conn, tid, fake_pid)
+    _kbd._set_worker_pid(conn, _kb.get_task(conn, tid), fake_pid)
     _kbd._record_worker_exit(fake_pid, raw_status)
     original_alive = _kb._pid_alive
     _kb._pid_alive = lambda p: False
@@ -1382,7 +1382,7 @@ def test_dead_worker_reap_reads_the_log_of_the_dispatching_board(kanban_home):
         log_path.write_text(_WORKER_LOG_TAIL)
         host_prefix = kb._claimer_id().split(":", 1)[0]
         assert kb.claim_task(conn, tid, claimer=f"{host_prefix}:mock") is not None
-        kbd._set_worker_pid(conn, tid, 991101)
+        kbd._set_worker_pid(conn, kb.get_task(conn, tid), 991101)
         kbd._record_worker_exit(991101, 0)
         original_alive = kb._pid_alive
         kb._pid_alive = lambda p: False

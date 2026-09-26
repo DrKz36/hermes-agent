@@ -741,7 +741,8 @@ def _cmd_claim(args: argparse.Namespace) -> int:
             return _err(f"cannot claim {args.task_id}: status={existing.status} "
                         f"lock={existing.claim_lock or '(none)'}")
         workspace = kbw.resolve_workspace(task)
-        kbw.set_workspace_path(conn, task.id, str(workspace))
+        if not kbw._publish_claimed_workspace(conn, task, workspace):
+            return _err(f"claim changed while preparing workspace: {task.id}")
     print(f"Claimed {task.id}\nWorkspace: {workspace}")
     return 0
 

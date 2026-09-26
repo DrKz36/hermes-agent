@@ -50,7 +50,7 @@ def _completed_card_with_worker(conn, proc, *, ended_ago: int = 600) -> tuple[st
     tid = kb.create_task(conn, title="finished", assignee="coder")
     kb.claim_task(conn, tid, claimer=kb._claimer_id())
     run_id = kb._current_run_id(conn, tid)
-    kbd._set_worker_pid(conn, tid, proc.pid)
+    kbd._set_worker_pid(conn, kb.get_task(conn, tid), proc.pid)
     assert kb.complete_task(conn, tid, result="done", expected_run_id=run_id) is True
     # Default: the run closed long enough ago that the reaper's grace window has passed.
     conn.execute("UPDATE task_runs SET ended_at = ended_at - ? WHERE id=?", (ended_ago, run_id))

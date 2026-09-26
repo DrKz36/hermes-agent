@@ -354,6 +354,7 @@ def _maybe_emit_scratch_tip(
     conn: sqlite3.Connection,
     task_id: str,
     workspace_kind: Optional[str],
+    *, run_id: Optional[int] = None,
 ) -> None:
     """Emit the first-use scratch-workspace tip once per install, right after a
     scratch workspace is materialized. No-op for ``worktree``/``dir`` (preserved
@@ -365,7 +366,7 @@ def _maybe_emit_scratch_tip(
         with _kb.write_txn(conn):
             _kb._append_event(
                 conn, task_id, "tip_scratch_workspace",
-                {"message": _SCRATCH_TIP_MESSAGE},
+                {"message": _SCRATCH_TIP_MESSAGE}, run_id=run_id,
             )
     except Exception:
         # Best-effort — never block the spawn loop over a help message.
@@ -575,6 +576,31 @@ def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
         raise ValueError(f"unknown workspace_kind: {kind}")
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def _publish_claimed_workspace(
+    conn: sqlite3.Connection, task: "Task", path: Path | str, *, branch_name: Optional[str] = None,
+) -> bool:
+    """Publish preparation only while the originating claim still owns the card.
+
+    Compare the source workspace/branch as well: resolution may have taken time
+    while an operator edited them. Keep both publications in one short transaction.
+    """
+    if task.current_run_id is None or not task.claim_lock:
+        return False
+    branch = task.branch_name if branch_name is None else branch_name
+    with _kb.write_txn(conn):
+        changed = conn.execute(
+            "UPDATE tasks SET workspace_path = ?, branch_name = ? "
+            "WHERE id = ? AND status = 'running' AND current_run_id = ? AND claim_lock = ? "
+            "AND workspace_path IS ? AND branch_name IS ? "
+            "AND EXISTS (SELECT 1 FROM task_runs r WHERE r.id = tasks.current_run_id "
+            "AND r.task_id = tasks.id AND r.claim_lock = tasks.claim_lock "
+            "AND r.status = 'running' AND r.ended_at IS NULL)",
+            (str(path), branch, task.id, task.current_run_id, task.claim_lock,
+             task.workspace_path, task.branch_name),
+        )
+        return changed.rowcount == 1
 
 
 def _set_task_column(conn: sqlite3.Connection, task_id: str, column: str, value: str) -> None:

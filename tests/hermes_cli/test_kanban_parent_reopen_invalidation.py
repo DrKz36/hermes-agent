@@ -101,7 +101,7 @@ def test_running_descendant_event_precedes_termination_via_reclaim_helper(
     )
     claimed = kb.claim_task(conn, child_id)
     assert claimed is not None and claimed.status == "running"
-    kbd._set_worker_pid(conn, child_id, 424242)
+    kbd._set_worker_pid(conn, kb.get_task(conn, child_id), 424242)
 
     kills: list[tuple] = []
 

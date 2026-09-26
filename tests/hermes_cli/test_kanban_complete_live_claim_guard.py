@@ -38,7 +38,7 @@ def _claimed_running_task(conn, *, live_worker: bool = True) -> tuple[str, int]:
     assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
     if live_worker:
         # This process stands in for the spawned worker: alive, fingerprinted.
-        kbd._set_worker_pid(conn, tid, os.getpid())
+        kbd._set_worker_pid(conn, kb.get_task(conn, tid), os.getpid())
     return tid, kb._current_run_id(conn, tid)
 
 
