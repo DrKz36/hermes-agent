@@ -152,6 +152,10 @@ def kanban_command(args: argparse.Namespace) -> int:
     if _is_delegated_child_cli_mutation(args):
         return _err("kanban: delegate_task child contexts cannot mutate Kanban tasks via the CLI")
 
+    rejection = _worker_lifecycle_rejection(args, action)
+    if rejection:
+        return _err(rejection)
+
     # `boards …` manages board metadata and the current-board pointer itself, so it must ignore
     # the `--board` routing override (else `--board beta boards show` reports beta).
     if action == "boards":
@@ -835,6 +839,31 @@ def _worker_run_id_for(task_id: str) -> Optional[int]:
         return None
 
 
+def _worker_lifecycle_rejection(args: argparse.Namespace, action: str) -> Optional[str]:
+    """Preflight worker identity and every target before lifecycle side effects."""
+    if action not in {"complete", "block", "schedule", "request-review", "request-changes"}:
+        return None
+    env_tid = os.environ.get("HERMES_KANBAN_TASK")
+    if not env_tid:
+        return None
+    # None is operator authority in DB lifecycle mutators, never a worker fallback.
+    if _worker_run_id_for(env_tid) is None:
+        return ("kanban: worker cannot prove ownership without a readable "
+                "HERMES_KANBAN_RUN_ID; refusing lifecycle mutation")
+    if action == "complete":
+        ids = list(args.task_ids or [])
+    elif action in {"block", "schedule"}:
+        ids = _bulk_ids(args)
+    else:
+        ids = [args.task_id]
+    try:
+        for tid in ids:
+            _worker_run_id_for(tid)
+    except ValueError as exc:
+        return f"kanban: {exc}"
+    return None
+
+
 def _goal_mode_handoff_rejection(task: Optional[kb.Task], evidence: str):
     """Goal judge for every terminal worker handoff (including review).
 
@@ -904,6 +933,9 @@ def _goal_gate_error(conn, tid: str, evidence: str, handoff: str, blocked_hint: 
 
 def _cmd_complete(args: argparse.Namespace) -> int:
     """Mark one or more tasks done. Supports a single id or a list."""
+    rejection = _worker_lifecycle_rejection(args, "complete")
+    if rejection:
+        return _err(rejection)
     ids, rc = _require_ids(args)
     if rc:
         return rc
@@ -990,6 +1022,9 @@ def _commented(conn, reason: Optional[str], author, prefix: str, op):
 
 
 def _cmd_block(args: argparse.Namespace) -> int:
+    rejection = _worker_lifecycle_rejection(args, "block")
+    if rejection:
+        return _err(rejection)
     reason = _joined_words(args.reason)
     kind = getattr(args, "kind", None)
     author = _profile_author()
@@ -1017,6 +1052,9 @@ def _cmd_block(args: argparse.Namespace) -> int:
 
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
+    rejection = _worker_lifecycle_rejection(args, "schedule")
+    if rejection:
+        return _err(rejection)
     reason = _joined_words(args.reason)
     author = _profile_author()
     ids = _bulk_ids(args)
@@ -1043,6 +1081,9 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
 
 
 def _cmd_request_review(args: argparse.Namespace) -> int:
+    rejection = _worker_lifecycle_rejection(args, "request-review")
+    if rejection:
+        return _err(rejection)
     tid = args.task_id
     summary = _stripped_or_none(getattr(args, "summary", None))
     metadata, rc = _parse_metadata_flag(getattr(args, "metadata", None))
@@ -1067,6 +1108,9 @@ def _cmd_request_review(args: argparse.Namespace) -> int:
 
 
 def _cmd_request_changes(args: argparse.Namespace) -> int:
+    rejection = _worker_lifecycle_rejection(args, "request-changes")
+    if rejection:
+        return _err(rejection)
     tid = args.task_id
     reason = " ".join(args.reason).strip()
     with kbc.connect_closing() as conn:
