@@ -310,8 +310,18 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def _cmd_heartbeat(args: argparse.Namespace) -> int:
     with kbc.connect_closing() as conn:
+        run_id = _worker_run_id_for(args.task_id)
+        if run_id is None and os.environ.get("HERMES_KANBAN_TASK"):
+            # Scoped to this task but unable to name its run: indistinguishable from a worker
+            # whose run was reclaimed, so nothing is written (read-only existence check only).
+            task = kb.get_task(conn, args.task_id)
+            if task is None or task.status != "running":
+                return _err(f"cannot heartbeat {args.task_id} (not running?)")
+            print(f"Heartbeat not recorded for {args.task_id}: "
+                  "HERMES_KANBAN_RUN_ID is missing or unreadable")
+            return 0
         ok = kbd.heartbeat_worker(conn, args.task_id, note=getattr(args, "note", None),
-                                 expected_run_id=_worker_run_id_for(args.task_id))
+                                 expected_run_id=run_id)
     return _ok_or_err(ok, f"cannot heartbeat {args.task_id} (not running?)",
                       f"Heartbeat recorded for {args.task_id}")
 

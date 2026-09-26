@@ -291,7 +291,9 @@ def test_malformed_run_id_refused_but_nonlifecycle_allowed(monkeypatch, worker_e
     out = json.loads(kt._handle_complete({"summary": "stale worker says done"}))
     assert "refused" in out.get("error", "")
 
-    # Non-lifecycle tools are NOT gated: heartbeat still extends the claim.
+    # Non-lifecycle tools are NOT gated: heartbeat stays available (its claim extension is
+    # pinned to the run id, so an unbound worker extends nothing; see
+    # tests/hermes_cli/test_kanban_heartbeat_run_pin.py).
     out = json.loads(kt._handle_heartbeat({}))
     assert out.get("ok") is True
     with kbc.connect() as conn:

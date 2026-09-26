@@ -2388,16 +2388,23 @@ def goal_run_status(
 
 def heartbeat_claim(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
-    claimer: Optional[str] = None,
+    claimer: Optional[str] = None, expected_run_id: Optional[int] = None,
 ) -> bool:
-    """Extend a running claim; True if we still own it."""
+    """Extend a running claim; True if we still own it.
+
+    ``expected_run_id`` pins the extension to that run. Every run one dispatcher
+    claims carries its ``host:pid`` lock, so after a reclaim the lock alone would
+    let the old worker extend its successor's claim. ``None`` keeps the lock-only
+    contract of CLI/operator callers."""
     expires = int(time.time()) + _resolve_claim_ttl_seconds(ttl_seconds)
     lock = claimer or _claimer_id()
+    sql = "UPDATE tasks SET claim_expires = ? WHERE id = ? AND status = 'running' AND claim_lock = ?"
+    params: tuple = (expires, task_id, lock)
+    if expected_run_id is not None:
+        sql += " AND current_run_id = ?"
+        params += (int(expected_run_id),)
     with write_txn(conn):
-        cur = conn.execute(
-            "UPDATE tasks SET claim_expires = ? "
-            "WHERE id = ? AND status = 'running' AND claim_lock = ?", (expires, task_id, lock),
-        )
+        cur = conn.execute(sql, params)
         if cur.rowcount != 1:
             return False
         _extend_run_claim(conn, task_id, expires)

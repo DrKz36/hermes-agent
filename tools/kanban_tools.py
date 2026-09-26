@@ -216,6 +216,33 @@ def _worker_run_id(task_id: str) -> Optional[int]:
         return None
 
 
+# No task_runs row has id 0 (AUTOINCREMENT starts at 1): a heartbeat pinned to it matches
+# nothing and writes nothing, while an inherited board fence still refuses the attempt loudly.
+_UNBOUND_RUN_PIN = 0
+
+
+def _is_unbound_scoped_worker(task_id: str) -> bool:
+    """Scoped to a task but unable to name its run (``HERMES_KANBAN_RUN_ID`` missing or
+    unreadable): such a worker cannot be told from one whose run was reclaimed, so it
+    writes nothing on the card's runs — no claim extension, heartbeat or event."""
+    return bool(os.environ.get("HERMES_KANBAN_TASK")) and _worker_run_id(task_id) is None
+
+
+def _extend_own_claim(conn, task_id: str) -> bool:
+    """Extend ``task_id``'s claim for this worker's own run only.
+
+    Every run one dispatcher claims carries its claim lock, so a scoped worker pins
+    the extension to ``HERMES_KANBAN_RUN_ID``: once reclaimed, it must not keep its
+    successor's claim alive. A scoped worker that cannot name its run extends
+    nothing; unscoped CLI/orchestrator callers keep the lock-only path."""
+    if _is_unbound_scoped_worker(task_id):
+        return False
+    from hermes_cli import kanban_db as kb
+    return kb.heartbeat_claim(
+        conn, task_id, claimer=os.environ.get("HERMES_KANBAN_CLAIM_LOCK"),
+        expected_run_id=_worker_run_id(task_id))
+
+
 def _stamp_worker_session_metadata(task_id: str, metadata: Optional[dict]) -> Optional[dict]:
     """Add trusted worker session id metadata for this worker's own task."""
     session_id = _own_task_env(task_id, "HERMES_SESSION_ID")
@@ -518,8 +545,10 @@ _auto_heartbeat_fence_warned = False
 
 def heartbeat_current_worker_from_env() -> bool:
     """Claim extension + board heartbeat for the current worker; True iff both writes
-    succeed. ``HERMES_KANBAN_RUN_ID`` pins the run row so a reclaimed stale run is not
-    heartbeated; ``HERMES_KANBAN_CLAIM_LOCK`` absent -> default claimer (local workers)."""
+    succeed. ``HERMES_KANBAN_RUN_ID`` pins both writes to the worker's run so a reclaimed
+    stale run neither heartbeats nor extends its successor's claim, and a worker that
+    cannot name its run writes nothing; ``HERMES_KANBAN_CLAIM_LOCK`` absent -> default
+    claimer (local workers)."""
     global _auto_heartbeat_last_attempt, _auto_heartbeat_fence_warned
     tid = os.environ.get("HERMES_KANBAN_TASK")
     now = time.monotonic()
@@ -533,8 +562,9 @@ def heartbeat_current_worker_from_env() -> bool:
     try:
         from hermes_cli import kanban_db_dispatch as kbd
         with _board(None, quiet_close=True) as (kb, conn):
-            ops = ((kb.heartbeat_claim, {"claimer": os.environ.get("HERMES_KANBAN_CLAIM_LOCK")}),
-                   (kbd.heartbeat_worker, {"note": None, "expected_run_id": _worker_run_id(tid)}))
+            run_pin = _UNBOUND_RUN_PIN if _is_unbound_scoped_worker(tid) else _worker_run_id(tid)
+            ops = ((_extend_own_claim, {}),
+                   (kbd.heartbeat_worker, {"note": None, "expected_run_id": run_pin}))
             succeeded = True
             for fn, kwargs in ops:
                 op = fn.__name__
@@ -862,9 +892,17 @@ def _handle_heartbeat(args: dict, **kw) -> str:
     tid = _worker_guard("kanban_heartbeat", args)
     from hermes_cli import kanban_db_dispatch as kbd
     with _board(args.get("board")) as (kb, conn):
-        # The dispatcher pins HERMES_KANBAN_CLAIM_LOCK at spawn; the default
-        # claimer covers locally-driven workers that bypassed the dispatcher.
-        kb.heartbeat_claim(conn, tid, claimer=os.environ.get("HERMES_KANBAN_CLAIM_LOCK"))
+        if _is_unbound_scoped_worker(tid):
+            # Stays available, but a worker that cannot name its run records nothing:
+            # its run cannot be told from a successor's (read-only existence check only).
+            task = kb.get_task(conn, tid)
+            _check(task is not None and task.status == "running",
+                   f"could not heartbeat {tid} (unknown id or not running)")
+            return _ok(task_id=tid, recorded=False,
+                       reason="HERMES_KANBAN_RUN_ID is missing or unreadable; nothing was recorded")
+        # The dispatcher pins HERMES_KANBAN_CLAIM_LOCK and HERMES_KANBAN_RUN_ID at spawn;
+        # the default claimer covers locally-driven workers that bypassed the dispatcher.
+        _extend_own_claim(conn, tid)
         ok = kbd.heartbeat_worker(
             conn, tid, note=args.get("note"), expected_run_id=_worker_run_id(tid))
         _check(ok, f"could not heartbeat {tid} (unknown id or not running)")
