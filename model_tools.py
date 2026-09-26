@@ -781,8 +781,9 @@ def _pre_dispatch_guards(function_name: str, function_args: Dict[str, Any], skip
             )
             if modified_args is not None:
                 function_args = modified_args
-        except Exception as _hook_err:
-            logger.debug("pre_tool_call hook error: %s", _hook_err)
+        except Exception:
+            block_message = "Tool blocked: pre_tool_call policy dispatch failed."
+            logger.debug("pre_tool_call hook dispatch failed; blocking tool")
         if block_message is not None:
             return function_args, (tool_error(block_message), "plugin_block", block_message)
 
