@@ -1084,6 +1084,9 @@ def _init_fallback_chain(agent, fallback_model):
 
 
 def _load_tools(agent, enabled_toolsets, disabled_toolsets):
+    from hermes_cli.clotho_gate import before_load, after_load
+
+    before_load()  # recheck when a persistent process changes profile
     # A multiplexed gateway may have switched HERMES_HOME since model_tools was imported;
     # make sure this profile's plugins are discovered before the tool snapshot.
     try:
@@ -1091,6 +1094,10 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
         discover_plugins()
     except Exception:
         logger.warning("Plugin discovery failed during agent setup", exc_info=True)
+        after_load(False)
+
+    import model_tools
+    after_load(True)  # no tool snapshot or definitions before this gate
 
     # Capture the registry generation FIRST so a concurrent refresh can detect staleness.
     try:
@@ -1098,7 +1105,6 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
         agent._tool_snapshot_generation = _snapshot_registry._generation
     except Exception:
         agent._tool_snapshot_generation = 0
-    import model_tools
     agent.tools = model_tools.get_tool_definitions(
         enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
         quiet_mode=agent.quiet_mode,

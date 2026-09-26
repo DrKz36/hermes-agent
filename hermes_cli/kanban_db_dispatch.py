@@ -2586,12 +2586,17 @@ def _resolve_hermes_argv() -> list[str]:
 
     env_bin = os.environ.get("HERMES_BIN", "").strip()
     if env_bin:
+        # An explicit pinned launcher must never silently select this install.
+        if _kb._IS_WINDOWS and _is_windows_batch_shim(env_bin):
+            raise ValueError("HERMES_BIN must not be a Windows batch shim")
         if _looks_like_path(env_bin):
             return _hermes_path_argv(env_bin)
         resolved_env_bin = _safe_which_no_cwd(env_bin)
         if resolved_env_bin:
+            if _kb._IS_WINDOWS and _is_windows_batch_shim(resolved_env_bin):
+                raise ValueError("HERMES_BIN resolves to a Windows batch shim")
             return _hermes_path_argv(resolved_env_bin)
-        return _module_hermes_argv()
+        raise ValueError("HERMES_BIN could not be resolved")
 
     try:
         if importlib.util.find_spec("hermes_cli") is not None:

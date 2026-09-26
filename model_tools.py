@@ -145,6 +145,10 @@ def _run_async(coro):
 
 
 # --- Tool discovery (importing each tools/*.py triggers registry.register) ---
+# run_agent can import this module without the CLI startup path.
+from hermes_cli.clotho_gate import before_load as _clotho_before_load
+
+_clotho_before_load()
 discover_builtin_tools()
 
 # MCP discovery is deliberately NOT run here: it blocks up to 120 s and the

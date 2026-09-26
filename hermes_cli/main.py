@@ -2951,6 +2951,10 @@ def _prepare_agent_startup(args) -> None:
     if not (args.command in _AGENT_COMMANDS or _agent_subcommand_selected(args)):
         return
 
+    from hermes_cli.clotho_gate import before_load
+
+    before_load()  # outside permissive discovery handlers
+
     _accept_hooks = bool(getattr(args, "accept_hooks", False))
     if not _is_tui_chat_launch(args):
         # The TUI backend does its own discovery; the launcher only spawns Node.
