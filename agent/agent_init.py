@@ -1094,10 +1094,10 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
         discover_plugins()
     except Exception:
         logger.warning("Plugin discovery failed during agent setup", exc_info=True)
-        after_load(False)
+        after_load(False, getattr(agent, "api_mode", None))
 
     import model_tools
-    after_load(True)  # no tool snapshot or definitions before this gate
+    after_load(True, getattr(agent, "api_mode", None))  # no tool snapshot or definitions before this gate
 
     # Capture the registry generation FIRST so a concurrent refresh can detect staleness.
     try:

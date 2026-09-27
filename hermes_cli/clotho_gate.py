@@ -63,17 +63,32 @@ def before_load():
     _deny()
 
 
-def after_load(discovery_ok):
-    """Refuse failed registration before taking the session's tool snapshot."""
+def after_load(discovery_ok, api_mode):
+    """Refuse failed registration before taking the session's tool snapshot.
+
+    api_mode is the agent's effective route, which a resumed session (ACP) can
+    restore from state.db without reading config: app-server runs its built-in
+    tools outside pre_tool_call.
+    """
     try:
         if not required():
             return
-        if discovery_ok is True:
+        if discovery_ok is True and str(api_mode or "").strip().lower() != "codex_app_server":
             from hermes_cli.plugins import get_plugin_manager
 
             root = plugin_root()
             if _preflight_module(root).loaded_preflight(get_plugin_manager(), root) is True:
                 return
+    except (Exception, SystemExit):
+        pass
+    _deny()
+
+
+def before_app_server_turn():
+    """api_mode stays mutable after launch (model switch, runtime restore): refuse each turn."""
+    try:
+        if not required():
+            return
     except (Exception, SystemExit):
         pass
     _deny()

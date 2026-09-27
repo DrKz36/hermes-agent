@@ -173,6 +173,47 @@ class ClothoGateTests(unittest.TestCase):
         self.home = self.home.parent / "relecteur"  # no inherited success cache
         self.assert_refused(self.gate.before_load)
 
+    def test_app_server_agent_route_stops_before_snapshot(self):
+        # A resumed ACP session restores api_mode from state.db without reading config.
+        self.install_synthetic_policy()
+        for route in ("codex_app_server", " CODEX_APP_SERVER "):
+            with self.subTest(route=route):
+                self.events.clear()
+                load, agent, _ = self.tool_loader()
+                agent.api_mode = route
+                self.assert_refused(load)
+                self.assertEqual(["before", "discover"], self.events)
+                self.assertFalse(hasattr(agent, "_tool_snapshot_generation"))
+        self.events.clear()
+        load, agent, reached = self.tool_loader()
+        agent.api_mode = "codex_responses"
+        with self.assertRaises(reached):
+            load()
+        self.assertEqual(["before", "discover", "after", "snapshot", "definitions"], self.events)
+
+    def test_app_server_turn_is_refused_for_protected_profiles_only(self):
+        class ReachedSession(Exception):
+            pass
+        def ensure(agent, messages):
+            self.events.append("session")
+            raise ReachedSession()
+        namespace = {"_ensure_codex_session": ensure, "Any": object, "Dict": dict, "List": list}
+        function("agent/codex_runtime.py", "_clotho_app_server_gate", namespace)
+        turn = function("agent/codex_runtime.py", "run_codex_app_server_turn", namespace)
+        call = lambda: turn(SimpleNamespace(), user_message="u", original_user_message="u",
+                            messages=[], effective_task_id="t")
+        for name in ("sol-dev", "relecteur"):
+            with self.subTest(profile=name):
+                self.home = self.home.parent / name
+                self.assert_refused(call)  # no plugin needed: app-server is never allowed there
+        self.assertEqual([], self.events)
+        self.home = self.home.parent / "clotho"
+        with self.assertRaises(ReachedSession):
+            call()
+        os.environ["HERMES_KANBAN_TASK"] = "synthetic-card"
+        self.assertIn("[kanban-worker-exit] rc=3", self.assert_refused(call))
+        self.assertEqual(["session"], self.events)
+
     def test_ast_model_tools_gate_is_outside_handler_before_both_discoveries(self):
         tree = ast.parse((ROOT / "model_tools.py").read_text(encoding="utf-8-sig"))
         nodes = {node.value.func.id: node.lineno for node in tree.body
